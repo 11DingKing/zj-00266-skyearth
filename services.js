@@ -145,6 +145,62 @@ function ensureEscalationRules() {
 
 ensureBaseData();
 
+function validateSourceMetricMatch(sourceTypeId, metricId) {
+  const metric = db
+    .prepare("SELECT * FROM metric_types WHERE id = ?")
+    .get(metricId);
+  if (!metric) {
+    throw new Error(`指标 ID ${metricId} 不存在`);
+  }
+  const source = db
+    .prepare("SELECT * FROM data_source_types WHERE id = ?")
+    .get(sourceTypeId);
+  if (!source) {
+    throw new Error(`数据源类型 ID ${sourceTypeId} 不存在`);
+  }
+  if (metric.source_type_id !== sourceTypeId) {
+    const expectedSource = db
+      .prepare("SELECT * FROM data_source_types WHERE id = ?")
+      .get(metric.source_type_id);
+    throw new Error(
+      `来源与指标不匹配：指标 [${metric.metric_name}] 只能由 [${expectedSource ? expectedSource.type_name : "未知来源"}] 产生，当前使用的是 [${source.type_name}]`,
+    );
+  }
+  return { metric, source };
+}
+
+function validatePointSourceBinding(pointId, sourceTypeId) {
+  const binding = db
+    .prepare(
+      "SELECT * FROM point_data_sources WHERE point_id = ? AND source_type_id = ? AND status = 'active'",
+    )
+    .get(pointId, sourceTypeId);
+  if (!binding) {
+    const point = db
+      .prepare("SELECT * FROM monitoring_points WHERE id = ?")
+      .get(pointId);
+    const source = db
+      .prepare("SELECT * FROM data_source_types WHERE id = ?")
+      .get(sourceTypeId);
+    if (!point) {
+      throw new Error(`点位 ID ${pointId} 不存在`);
+    }
+    if (!source) {
+      throw new Error(`数据源类型 ID ${sourceTypeId} 不存在`);
+    }
+    throw new Error(
+      `点位未挂接该来源：点位 [${point.name}] 未挂接 [${source.type_name}] 数据源，或该数据源已停用`,
+    );
+  }
+  return binding;
+}
+
+function validateObservationData(data) {
+  const { point_id, source_type_id, metric_id } = data;
+  validatePointSourceBinding(point_id, source_type_id);
+  return validateSourceMetricMatch(source_type_id, metric_id);
+}
+
 function getDataSourceByCode(code) {
   return db
     .prepare("SELECT * FROM data_source_types WHERE type_code = ?")
@@ -210,11 +266,21 @@ function createPoint(data) {
   const pointId = info.lastInsertRowid;
 
   if (data.data_sources && Array.isArray(data.data_sources)) {
+    const validSourceIds = db
+      .prepare("SELECT id FROM data_source_types")
+      .all()
+      .map((s) => s.id);
+
     const linkStmt = db.prepare(`
       INSERT OR IGNORE INTO point_data_sources (point_id, source_type_id, device_id, status)
       VALUES (?, ?, ?, ?)
     `);
     data.data_sources.forEach((ds) => {
+      if (!validSourceIds.includes(ds.source_type_id)) {
+        throw new Error(
+          `数据源类型 ID ${ds.source_type_id} 无效，有效 ID 为 [${validSourceIds.join(", ")}]`,
+        );
+      }
       linkStmt.run(
         pointId,
         ds.source_type_id,
@@ -267,6 +333,12 @@ function getAlertRule(metricId) {
 }
 
 function createAlertRule(rule) {
+  const metric = db
+    .prepare("SELECT * FROM metric_types WHERE id = ?")
+    .get(rule.metric_id);
+  if (!metric) {
+    throw new Error(`指标 ID ${rule.metric_id} 不存在`);
+  }
   const stmt = db.prepare(`
     INSERT INTO alert_rules (metric_id, min_normal, max_normal, warn_threshold, critical_threshold, enabled)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -321,6 +393,7 @@ function evaluateBreach(value, rule) {
 }
 
 function insertObservation(data) {
+  validateObservationData(data);
   const stmt = db.prepare(`
     INSERT INTO observations (point_id, source_type_id, metric_id, value, observed_at, extra_json)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -1265,6 +1338,9 @@ module.exports = {
   ALERT_STATUS,
   WORK_ORDER_STATUS,
   ensureBaseData,
+  validateSourceMetricMatch,
+  validatePointSourceBinding,
+  validateObservationData,
   getDataSourceByCode,
   getMetricByCode,
   listPoints,

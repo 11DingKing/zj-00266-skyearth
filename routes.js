@@ -94,6 +94,7 @@ router.post("/observations", (req, res) => {
       continue;
     }
     try {
+      services.validateObservationData(item);
       const obs = services.insertObservation(item);
       created.push(obs);
     } catch (err) {
@@ -127,6 +128,7 @@ router.post("/observations/batch", (req, res) => {
       continue;
     }
     try {
+      services.validateObservationData(item);
       created.push(services.insertObservation(item));
     } catch (err) {
       errors.push({ index: i, error: err.message });
