@@ -1,10 +1,22 @@
 const db = require("./db");
-
-const SEVERITY = {
-  NORMAL: "normal",
-  WARNING: "warning",
-  CRITICAL: "critical",
-};
+const {
+  SEVERITY,
+  evaluateBreach,
+  mergeSeverity,
+  calculateAlertLevel,
+} = require("./breach");
+const {
+  execListQuery,
+  execStatsQuery,
+  buildQueryFilters,
+  buildWhere,
+  OBSERVATION_FILTERS,
+  ALERT_FILTERS,
+  ALERT_STATS_FILTERS,
+  WORK_ORDER_FILTERS,
+  DISPOSAL_STATS_FILTERS,
+  OBSERVATION_SERIES_FILTERS,
+} = require("./query-builder");
 
 const ALERT_STATUS = {
   OPEN: "open",
@@ -365,33 +377,6 @@ function listAlertRules() {
     .all();
 }
 
-function evaluateBreach(value, rule) {
-  let severity = SEVERITY.NORMAL;
-  let breachRatio = 0;
-
-  if (rule.max_normal !== null && value > rule.max_normal) {
-    const diff = value - rule.max_normal;
-    if (rule.critical_threshold !== null && diff >= rule.critical_threshold) {
-      severity = SEVERITY.CRITICAL;
-      breachRatio = diff / (rule.warn_threshold || 1);
-    } else if (rule.warn_threshold !== null && diff >= rule.warn_threshold) {
-      severity = SEVERITY.WARNING;
-      breachRatio = diff / rule.warn_threshold;
-    }
-  } else if (rule.min_normal !== null && value < rule.min_normal) {
-    const diff = rule.min_normal - value;
-    if (rule.critical_threshold !== null && diff >= rule.critical_threshold) {
-      severity = SEVERITY.CRITICAL;
-      breachRatio = diff / (rule.warn_threshold || 1);
-    } else if (rule.warn_threshold !== null && diff >= rule.warn_threshold) {
-      severity = SEVERITY.WARNING;
-      breachRatio = diff / rule.warn_threshold;
-    }
-  }
-
-  return { severity, breachRatio };
-}
-
 function insertObservation(data) {
   validateObservationData(data);
   const stmt = db.prepare(`
@@ -430,13 +415,10 @@ function processAlertForObservation(obs) {
 
   if (openAlert) {
     const newBreachCount = openAlert.breach_count + 1;
-    const newLevel = Math.min(5, 1 + Math.floor(newBreachCount / 3));
+    const newLevel = calculateAlertLevel(newBreachCount);
     const newMin = Math.min(openAlert.min_value, obs.value);
     const newMax = Math.max(openAlert.max_value, obs.value);
-    const newSeverity =
-      severity === SEVERITY.CRITICAL || openAlert.severity === SEVERITY.CRITICAL
-        ? SEVERITY.CRITICAL
-        : severity;
+    const newSeverity = mergeSeverity(openAlert.severity, severity);
 
     db.prepare(
       `
@@ -478,7 +460,7 @@ function processAlertForObservation(obs) {
       obs.id,
       severity,
       ALERT_STATUS.OPEN,
-      1,
+      calculateAlertLevel(1),
       1,
       obs.value,
       obs.value,
@@ -492,83 +474,29 @@ function processAlertForObservation(obs) {
 }
 
 function listObservations(params = {}) {
-  const conditions = [];
-  const args = [];
-
-  if (params.point_id) {
-    conditions.push("o.point_id = ?");
-    args.push(params.point_id);
-  }
-  if (params.source_type_id) {
-    conditions.push("o.source_type_id = ?");
-    args.push(params.source_type_id);
-  }
-  if (params.metric_id) {
-    conditions.push("o.metric_id = ?");
-    args.push(params.metric_id);
-  }
-  if (params.start_time) {
-    conditions.push("o.observed_at >= ?");
-    args.push(params.start_time);
-  }
-  if (params.end_time) {
-    conditions.push("o.observed_at <= ?");
-    args.push(params.end_time);
-  }
-
-  const where = conditions.length ? "WHERE " + conditions.join(" AND ") : "";
-  const sql = `
-    SELECT o.*, mp.code as point_code, mp.name as point_name,
-           dst.type_code as source_code, dst.type_name as source_name,
-           mt.metric_code, mt.metric_name, mt.unit
-    FROM observations o
-    JOIN monitoring_points mp ON mp.id = o.point_id
-    JOIN data_source_types dst ON dst.id = o.source_type_id
-    JOIN metric_types mt ON mt.id = o.metric_id
-    ${where}
-    ORDER BY o.observed_at DESC
-    LIMIT ? OFFSET ?
-  `;
-  const limit = params.limit || 100;
-  const offset = params.offset || 0;
-  return db.prepare(sql).all(...args, limit, offset);
+  return execListQuery(
+    "SELECT o.*, mp.code as point_code, mp.name as point_name, dst.type_code as source_code, dst.type_name as source_name, mt.metric_code, mt.metric_name, mt.unit",
+    "FROM observations o JOIN monitoring_points mp ON mp.id = o.point_id JOIN data_source_types dst ON dst.id = o.source_type_id JOIN metric_types mt ON mt.id = o.metric_id",
+    params,
+    {
+      filterConfig: OBSERVATION_FILTERS,
+      orderBy: "o.observed_at DESC",
+      tablePrefix: "o",
+    },
+  );
 }
 
 function listAlerts(params = {}) {
-  const conditions = [];
-  const args = [];
-
-  if (params.point_id) {
-    conditions.push("a.point_id = ?");
-    args.push(params.point_id);
-  }
-  if (params.metric_id) {
-    conditions.push("a.metric_id = ?");
-    args.push(params.metric_id);
-  }
-  if (params.status) {
-    conditions.push("a.status = ?");
-    args.push(params.status);
-  }
-  if (params.severity) {
-    conditions.push("a.severity = ?");
-    args.push(params.severity);
-  }
-
-  const where = conditions.length ? "WHERE " + conditions.join(" AND ") : "";
-  const sql = `
-    SELECT a.*, mp.code as point_code, mp.name as point_name,
-           mt.metric_code, mt.metric_name, mt.unit
-    FROM alerts a
-    JOIN monitoring_points mp ON mp.id = a.point_id
-    JOIN metric_types mt ON mt.id = a.metric_id
-    ${where}
-    ORDER BY a.updated_at DESC
-    LIMIT ? OFFSET ?
-  `;
-  const limit = params.limit || 100;
-  const offset = params.offset || 0;
-  return db.prepare(sql).all(...args, limit, offset);
+  return execListQuery(
+    "SELECT a.*, mp.code as point_code, mp.name as point_name, mt.metric_code, mt.metric_name, mt.unit",
+    "FROM alerts a JOIN monitoring_points mp ON mp.id = a.point_id JOIN metric_types mt ON mt.id = a.metric_id",
+    params,
+    {
+      filterConfig: ALERT_FILTERS,
+      orderBy: "a.updated_at DESC",
+      tablePrefix: "a",
+    },
+  );
 }
 
 function getAlert(id) {
@@ -689,64 +617,36 @@ function closeAlert(id, data = {}) {
 
 function getObservationSeries(params) {
   if (!params.point_id || !params.metric_id) return [];
-  const conditions = ["point_id = ?", "metric_id = ?"];
-  const args = [params.point_id, params.metric_id];
-
-  if (params.start_time) {
-    conditions.push("observed_at >= ?");
-    args.push(params.start_time);
-  }
-  if (params.end_time) {
-    conditions.push("observed_at <= ?");
-    args.push(params.end_time);
-  }
+  const filters = buildQueryFilters(params, OBSERVATION_SERIES_FILTERS);
+  const { where, args } = buildWhere(filters);
 
   const sql = `
     SELECT observed_at as time, value
     FROM observations
-    WHERE ${conditions.join(" AND ")}
+    ${where}
     ORDER BY observed_at ASC
   `;
   return db.prepare(sql).all(...args);
 }
 
 function getAlertStats(params = {}) {
-  const conditions = [];
-  const args = [];
-  if (params.point_id) {
-    conditions.push("a.point_id = ?");
-    args.push(params.point_id);
-  }
-  if (params.start_time) {
-    conditions.push("a.first_breach_at >= ?");
-    args.push(params.start_time);
-  }
-  if (params.end_time) {
-    conditions.push("a.first_breach_at <= ?");
-    args.push(params.end_time);
-  }
-  const where = conditions.length ? "WHERE " + conditions.join(" AND ") : "";
-
-  return db
-    .prepare(
-      `
-    SELECT
-      a.point_id, mp.code as point_code, mp.name as point_name,
-      a.metric_id, mt.metric_code, mt.metric_name,
-      COUNT(*) as total_count,
-      SUM(CASE WHEN a.severity = 'warning' THEN 1 ELSE 0 END) as warning_count,
-      SUM(CASE WHEN a.severity = 'critical' THEN 1 ELSE 0 END) as critical_count,
-      SUM(CASE WHEN a.status = 'open' THEN 1 ELSE 0 END) as open_count,
-      SUM(CASE WHEN a.status = 'closed' THEN 1 ELSE 0 END) as closed_count
-    FROM alerts a
-    JOIN monitoring_points mp ON mp.id = a.point_id
-    JOIN metric_types mt ON mt.id = a.metric_id
-    ${where}
-    GROUP BY a.point_id, a.metric_id
-    ORDER BY total_count DESC
-  `,
-    )
-    .all(...args);
+  return execStatsQuery(
+    `a.point_id, mp.code as point_code, mp.name as point_name,
+     a.metric_id, mt.metric_code, mt.metric_name,
+     COUNT(*) as total_count,
+     SUM(CASE WHEN a.severity = 'warning' THEN 1 ELSE 0 END) as warning_count,
+     SUM(CASE WHEN a.severity = 'critical' THEN 1 ELSE 0 END) as critical_count,
+     SUM(CASE WHEN a.status = 'open' THEN 1 ELSE 0 END) as open_count,
+     SUM(CASE WHEN a.status = 'closed' THEN 1 ELSE 0 END) as closed_count`,
+    "FROM alerts a JOIN monitoring_points mp ON mp.id = a.point_id JOIN metric_types mt ON mt.id = a.metric_id",
+    params,
+    {
+      filterConfig: ALERT_STATS_FILTERS,
+      groupBy: "a.point_id, a.metric_id",
+      orderBy: "total_count DESC",
+      tablePrefix: "a",
+    },
+  );
 }
 
 function listDataSourceTypes() {
@@ -766,43 +666,16 @@ function listMetricTypes() {
 }
 
 function listAlertsWithWorkOrder(params = {}) {
-  const conditions = [];
-  const args = [];
-
-  if (params.point_id) {
-    conditions.push("a.point_id = ?");
-    args.push(params.point_id);
-  }
-  if (params.metric_id) {
-    conditions.push("a.metric_id = ?");
-    args.push(params.metric_id);
-  }
-  if (params.status) {
-    conditions.push("a.status = ?");
-    args.push(params.status);
-  }
-  if (params.severity) {
-    conditions.push("a.severity = ?");
-    args.push(params.severity);
-  }
-
-  const where = conditions.length ? "WHERE " + conditions.join(" AND ") : "";
-  const sql = `
-    SELECT a.*, mp.code as point_code, mp.name as point_name,
-           mt.metric_code, mt.metric_name, mt.unit,
-           wo.id as work_order_id, wo.status as wo_status, wo.assignee as wo_assignee,
-           wo.deadline as wo_deadline, wo.escalation_level as wo_escalation_level
-    FROM alerts a
-    JOIN monitoring_points mp ON mp.id = a.point_id
-    JOIN metric_types mt ON mt.id = a.metric_id
-    LEFT JOIN work_orders wo ON wo.alert_id = a.id
-    ${where}
-    ORDER BY a.updated_at DESC
-    LIMIT ? OFFSET ?
-  `;
-  const limit = params.limit || 100;
-  const offset = params.offset || 0;
-  return db.prepare(sql).all(...args, limit, offset);
+  return execListQuery(
+    "SELECT a.*, mp.code as point_code, mp.name as point_name, mt.metric_code, mt.metric_name, mt.unit, wo.id as work_order_id, wo.status as wo_status, wo.assignee as wo_assignee, wo.deadline as wo_deadline, wo.escalation_level as wo_escalation_level",
+    "FROM alerts a JOIN monitoring_points mp ON mp.id = a.point_id JOIN metric_types mt ON mt.id = a.metric_id LEFT JOIN work_orders wo ON wo.alert_id = a.id",
+    params,
+    {
+      filterConfig: ALERT_FILTERS,
+      orderBy: "a.updated_at DESC",
+      tablePrefix: "a",
+    },
+  );
 }
 
 function dispatchAlert(alertId, data) {
@@ -892,23 +765,23 @@ function dispatchAlert(alertId, data) {
 }
 
 function listWorkOrders(params = {}) {
-  const conditions = [];
-  const args = [];
-
-  if (params.status) {
-    conditions.push("wo.status = ?");
-    args.push(params.status);
-  }
-  if (params.assignee) {
-    conditions.push("wo.assignee = ?");
-    args.push(params.assignee);
-  }
+  const extraFilters = {};
   if (params.overdue === "true" || params.overdue === "1") {
-    conditions.push("wo.deadline < datetime('now')");
-    conditions.push("wo.status NOT IN ('completed')");
+    extraFilters.overdue = {
+      op: "RAW",
+      sql: "wo.deadline < datetime('now') AND wo.status NOT IN ('completed')",
+    };
   }
 
-  const where = conditions.length ? "WHERE " + conditions.join(" AND ") : "";
+  const filters = {
+    ...buildQueryFilters(params, WORK_ORDER_FILTERS),
+    ...extraFilters,
+  };
+  const { where, args } = buildWhere(filters, null, "wo");
+
+  const limit = params.limit || 100;
+  const offset = params.offset || 0;
+
   const sql = `
     SELECT wo.*, a.severity as alert_severity, a.point_id, a.metric_id,
            mp.code as point_code, mp.name as point_name,
@@ -922,8 +795,7 @@ function listWorkOrders(params = {}) {
     ORDER BY wo.updated_at DESC
     LIMIT ? OFFSET ?
   `;
-  const limit = params.limit || 100;
-  const offset = params.offset || 0;
+
   return db.prepare(sql).all(...args, limit, offset);
 }
 
@@ -1190,81 +1062,62 @@ function checkAndEscalateOverdue() {
 }
 
 function getDisposalStatsByAssignee(params = {}) {
-  const conditions = [];
-  const args = [];
-
-  if (params.start_time) {
-    conditions.push("wo.created_at >= ?");
-    args.push(params.start_time);
-  }
-  if (params.end_time) {
-    conditions.push("wo.created_at <= ?");
-    args.push(params.end_time);
-  }
-
-  const where = conditions.length ? "WHERE " + conditions.join(" AND ") : "";
-
-  return db
-    .prepare(
-      `
-    SELECT
-      wo.assignee,
-      COUNT(*) as total_orders,
-      SUM(CASE WHEN wo.status = 'completed' THEN 1 ELSE 0 END) as completed_orders,
-      SUM(CASE WHEN wo.deadline < datetime('now') AND wo.status NOT IN ('completed') THEN 1 ELSE 0 END) as overdue_orders,
-      SUM(CASE WHEN wo.status = 'escalated' THEN 1 ELSE 0 END) as escalated_orders,
-      ROUND(AVG(CASE WHEN wo.accepted_at IS NOT NULL THEN (julianday(wo.accepted_at) - julianday(wo.created_at)) * 1440 END), 1) as avg_response_minutes,
-      ROUND(AVG(CASE WHEN wo.completed_at IS NOT NULL THEN (julianday(wo.completed_at) - julianday(wo.created_at)) * 1440 END), 1) as avg_completion_minutes,
-      ROUND(SUM(CASE WHEN wo.status = 'completed' THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1) as completion_rate,
-      ROUND(SUM(CASE WHEN wo.deadline < datetime('now') AND wo.status NOT IN ('completed') THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1) as overdue_rate
-    FROM work_orders wo
-    ${where}
-    GROUP BY wo.assignee
-    ORDER BY avg_completion_minutes ASC
-  `,
-    )
-    .all(...args);
+  return execStatsQuery(
+    `wo.assignee,
+     COUNT(*) as total_orders,
+     SUM(CASE WHEN wo.status = 'completed' THEN 1 ELSE 0 END) as completed_orders,
+     SUM(CASE WHEN wo.deadline < datetime('now') AND wo.status NOT IN ('completed') THEN 1 ELSE 0 END) as overdue_orders,
+     SUM(CASE WHEN wo.status = 'escalated' THEN 1 ELSE 0 END) as escalated_orders,
+     ROUND(AVG(CASE WHEN wo.accepted_at IS NOT NULL THEN (julianday(wo.accepted_at) - julianday(wo.created_at)) * 1440 END), 1) as avg_response_minutes,
+     ROUND(AVG(CASE WHEN wo.completed_at IS NOT NULL THEN (julianday(wo.completed_at) - julianday(wo.created_at)) * 1440 END), 1) as avg_completion_minutes,
+     ROUND(SUM(CASE WHEN wo.status = 'completed' THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1) as completion_rate,
+     ROUND(SUM(CASE WHEN wo.deadline < datetime('now') AND wo.status NOT IN ('completed') THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1) as overdue_rate`,
+    "FROM work_orders wo",
+    params,
+    {
+      filterConfig: DISPOSAL_STATS_FILTERS,
+      groupBy: "wo.assignee",
+      orderBy: "avg_completion_minutes ASC",
+      tablePrefix: "wo",
+    },
+  );
 }
 
 function getDisposalStatsByPoint(params = {}) {
-  const conditions = [];
-  const args = [];
-
-  if (params.start_time) {
-    conditions.push("wo.created_at >= ?");
-    args.push(params.start_time);
-  }
-  if (params.end_time) {
-    conditions.push("wo.created_at <= ?");
-    args.push(params.end_time);
-  }
-
-  const where = conditions.length ? "WHERE " + conditions.join(" AND ") : "";
-
-  return db
-    .prepare(
-      `
-    SELECT
-      a.point_id, mp.code as point_code, mp.name as point_name,
-      COUNT(DISTINCT a.id) as total_alerts,
-      COUNT(wo.id) as total_orders,
-      SUM(CASE WHEN wo.status = 'completed' THEN 1 ELSE 0 END) as completed_orders,
-      SUM(CASE WHEN wo.deadline < datetime('now') AND wo.status NOT IN ('completed') THEN 1 ELSE 0 END) as overdue_orders,
-      ROUND(AVG(CASE WHEN wo.completed_at IS NOT NULL THEN (julianday(wo.completed_at) - julianday(wo.created_at)) * 1440 END), 1) as avg_completion_minutes,
-      ROUND(SUM(CASE WHEN wo.deadline < datetime('now') AND wo.status NOT IN ('completed') THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(wo.id), 0), 1) as overdue_rate
-    FROM alerts a
-    JOIN monitoring_points mp ON mp.id = a.point_id
-    LEFT JOIN work_orders wo ON wo.alert_id = a.id
-    ${where}
-    GROUP BY a.point_id
-    ORDER BY avg_completion_minutes ASC
-  `,
-    )
-    .all(...args);
+  return execStatsQuery(
+    `a.point_id, mp.code as point_code, mp.name as point_name,
+     COUNT(DISTINCT a.id) as total_alerts,
+     COUNT(wo.id) as total_orders,
+     SUM(CASE WHEN wo.status = 'completed' THEN 1 ELSE 0 END) as completed_orders,
+     SUM(CASE WHEN wo.deadline < datetime('now') AND wo.status NOT IN ('completed') THEN 1 ELSE 0 END) as overdue_orders,
+     ROUND(AVG(CASE WHEN wo.completed_at IS NOT NULL THEN (julianday(wo.completed_at) - julianday(wo.created_at)) * 1440 END), 1) as avg_completion_minutes,
+     ROUND(SUM(CASE WHEN wo.deadline < datetime('now') AND wo.status NOT IN ('completed') THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(wo.id), 0), 1) as overdue_rate`,
+    "FROM alerts a JOIN monitoring_points mp ON mp.id = a.point_id LEFT JOIN work_orders wo ON wo.alert_id = a.id",
+    params,
+    {
+      filterConfig: DISPOSAL_STATS_FILTERS,
+      groupBy: "a.point_id",
+      orderBy: "avg_completion_minutes ASC",
+      tablePrefix: "wo",
+    },
+  );
 }
 
 function getDisposalTrend(params = {}) {
   const days = params.days || 14;
+  const extraFilters = {
+    date_range: {
+      op: "RAW",
+      sql: "wo.created_at >= DATE('now', '-' || ? || ' days')",
+      args: [days],
+    },
+  };
+
+  const filters = {
+    ...buildQueryFilters(params, DISPOSAL_STATS_FILTERS),
+    ...extraFilters,
+  };
+  const { where, args } = buildWhere(filters, null, "wo");
 
   return db
     .prepare(
@@ -1276,12 +1129,12 @@ function getDisposalTrend(params = {}) {
       ROUND(SUM(CASE WHEN wo.status = 'completed' THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 1) as completion_rate,
       ROUND(SUM(CASE WHEN wo.deadline < datetime('now') AND wo.status NOT IN ('completed') THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 1) as overdue_rate
     FROM work_orders wo
-    WHERE wo.created_at >= DATE('now', '-' || ? || ' days')
+    ${where}
     GROUP BY DATE(wo.created_at)
     ORDER BY date ASC
   `,
     )
-    .all(days);
+    .all(...args);
 }
 
 function listEscalationRules() {
@@ -1351,6 +1204,9 @@ module.exports = {
   getAlertRule,
   createAlertRule,
   listAlertRules,
+  evaluateBreach,
+  mergeSeverity,
+  calculateAlertLevel,
   insertObservation,
   listObservations,
   listAlerts,
